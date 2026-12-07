@@ -339,6 +339,184 @@ begin
 end $rt$;
 
 -- ============================================================
+-- KASPOS: Cafe POS tables
+-- ============================================================
+
+do $$ begin
+  create type order_status as enum ('pending', 'paid', 'completed', 'voided');
+exception when duplicate_object then null; end $$;
+
+create table if not exists public.menu_categories (
+  id          uuid primary key default gen_random_uuid(),
+  owner_id    uuid not null references public.owners (id) on delete cascade,
+  name        text not null check (char_length(name) between 1 and 60),
+  sort_order  int not null default 0,
+  created_at  timestamptz not null default now()
+);
+
+create table if not exists public.menu_items (
+  id             uuid primary key default gen_random_uuid(),
+  category_id    uuid not null references public.menu_categories (id) on delete cascade,
+  name           text not null check (char_length(name) between 1 and 120),
+  description    text default '',
+  price_cents    int not null check (price_cents >= 0),
+  is_available   boolean not null default true,
+  sort_order     int not null default 0,
+  created_at     timestamptz not null default now()
+);
+
+create table if not exists public.tables (
+  id         uuid primary key default gen_random_uuid(),
+  owner_id   uuid not null references public.owners (id) on delete cascade,
+  table_no   text not null check (char_length(table_no) between 1 and 10),
+  capacity   int not null default 4 check (capacity > 0),
+  is_active  boolean not null default true,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.orders (
+  id            uuid primary key default gen_random_uuid(),
+  table_id      uuid not null references public.tables (id) on delete cascade,
+  owner_id      uuid not null references public.owners (id) on delete cascade,
+  status        order_status not null default 'pending',
+  total_cents   int not null default 0 check (total_cents >= 0),
+  paid_cents    int not null default 0 check (paid_cents >= 0),
+  created_at    timestamptz not null default now(),
+  updated_at    timestamptz not null default now()
+);
+
+create table if not exists public.order_items (
+  id           uuid primary key default gen_random_uuid(),
+  order_id     uuid not null references public.orders (id) on delete cascade,
+  menu_item_id uuid not null references public.menu_items (id) on delete cascade,
+  qty          int not null check (qty > 0),
+  price_cents  int not null check (price_cents >= 0),
+  notes        text default '',
+  created_at   timestamptz not null default now()
+);
+
+create table if not exists public.inventory (
+  id          uuid primary key default gen_random_uuid(),
+  owner_id    uuid not null references public.owners (id) on delete cascade,
+  name        text not null check (char_length(name) between 1 and 120),
+  unit        text not null default 'pcs',
+  stock_qty   int not null default 0,
+  min_stock   int not null default 0,
+  created_at  timestamptz not null default now(),
+  updated_at  timestamptz not null default now()
+);
+
+-- ---------- Indexes ----------
+create index if not exists idx_menu_items_category on public.menu_items (category_id);
+create index if not exists idx_menu_items_owner on public.menu_items (category_id);
+create index if not exists idx_tables_owner on public.tables (owner_id);
+create index if not exists idx_orders_table on public.orders (table_id);
+create index if not exists idx_orders_owner on public.orders (owner_id, created_at desc);
+create index if not exists idx_order_items_order on public.order_items (order_id);
+create index if not exists idx_inventory_owner on public.inventory (owner_id);
+
+-- ---------- updated_at trigger ----------
+drop trigger if exists trg_orders_updated on public.orders;
+create trigger trg_orders_updated before update on public.orders
+  for each row execute function public.set_updated_at();
+
+drop trigger if exists trg_inventory_updated on public.inventory;
+create trigger trg_inventory_updated before update on public.inventory
+  for each row execute function public.set_updated_at();
+
+-- ---------- Row Level Security ----------
+alter table public.menu_categories enable row level security;
+alter table public.menu_items enable row level security;
+alter table public.tables enable row level security;
+alter table public.orders enable row level security;
+alter table public.order_items enable row level security;
+alter table public.inventory enable row level security;
+
+drop policy if exists menu_categories_public_read on public.menu_categories;
+create policy menu_categories_public_read on public.menu_categories
+  for select using (true);
+
+drop policy if exists menu_categories_write_own on public.menu_categories;
+create policy menu_categories_write_own on public.menu_categories
+  for all using (
+    exists (select 1 from public.owners o where o.id = (select auth.uid()) and o.id = owner_id)
+  );
+
+drop policy if exists menu_items_public_read on public.menu_items;
+create policy menu_items_public_read on public.menu_items
+  for select using (true);
+
+drop policy if exists menu_items_write_own on public.menu_items;
+create policy menu_items_write_own on public.menu_items
+  for all using (
+    exists (
+      select 1 from public.menu_categories c
+      join public.owners o on o.id = c.owner_id
+      where c.id = category_id and o.id = (select auth.uid())
+    )
+  );
+
+drop policy if exists tables_public_read on public.tables;
+create policy tables_public_read on public.tables
+  for select using (true);
+
+drop policy if exists tables_write_own on public.tables;
+create policy tables_write_own on public.tables
+  for all using (
+    exists (select 1 from public.owners o where o.id = (select auth.uid()) and o.id = owner_id)
+  );
+
+drop policy if exists orders_select_parties on public.orders;
+create policy orders_select_parties on public.orders
+  for select using (
+    exists (select 1 from public.owners o where o.id = (select auth.uid()) and o.id = owner_id)
+  );
+
+drop policy if exists orders_insert_own on public.orders;
+create policy orders_insert_own on public.orders
+  for insert with check (
+    exists (select 1 from public.owners o where o.id = (select auth.uid()) and o.id = owner_id)
+  );
+
+drop policy if exists orders_update_own on public.orders;
+create policy orders_update_own on public.orders
+  for update using (
+    exists (select 1 from public.owners o where o.id = (select auth.uid()) and o.id = owner_id)
+  );
+
+drop policy if exists order_items_select_parties on public.order_items;
+create policy order_items_select_parties on public.order_items
+  for select using (
+    exists (
+      select 1 from public.orders o
+      join public.owners ow on ow.id = o.owner_id
+      where o.id = order_id and ow.id = (select auth.uid())
+    )
+  );
+
+drop policy if exists order_items_insert_own on public.order_items;
+create policy order_items_insert_own on public.order_items
+  for insert with check (
+    exists (
+      select 1 from public.orders o
+      join public.owners ow on ow.id = o.owner_id
+      where o.id = order_id and ow.id = (select auth.uid())
+    )
+  );
+
+drop policy if exists inventory_select_own on public.inventory;
+create policy inventory_select_own on public.inventory
+  for select using (
+    exists (select 1 from public.owners o where o.id = (select auth.uid()) and o.id = owner_id)
+  );
+
+drop policy if exists inventory_write_own on public.inventory;
+create policy inventory_write_own on public.inventory
+  for all using (
+    exists (select 1 from public.owners o where o.id = (select auth.uid()) and o.id = owner_id)
+  );
+
+-- ============================================================
 -- Storage: avatars bucket (public read, user-scoped write)
 -- ============================================================
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
